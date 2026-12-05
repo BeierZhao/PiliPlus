@@ -1,0 +1,63 @@
+name: Auto CDN test build
+
+on:
+    push:
+        branches:
+            - feat/auto-cdn
+    workflow_dispatch:
+
+jobs:
+    android-x64:
+        name: Analyze and build Android x86_64 dev APK
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v7
+              with:
+                  fetch-depth: 0
+
+            - name: Setup Java
+              uses: actions/setup-java@v5
+              with:
+                  distribution: "zulu"
+                  java-version: "17"
+                  cache: "gradle"
+                  cache-dependency-path: |
+                      android/*.gradle*
+                      android/**/gradle-wrapper.properties
+
+            - name: Setup Flutter
+              uses: subosito/flutter-action@v2
+              with:
+                  channel: stable
+                  flutter-version-file: pubspec.yaml
+                  cache: true
+
+            - name: Apply Patch
+              shell: pwsh
+              run: lib/scripts/patch.ps1 android
+
+            - name: Pub get
+              run: flutter pub get
+
+            - name: Analyze changed files
+              run: >
+                  flutter analyze --no-fatal-infos
+                  lib/utils/cdn_selector.dart
+                  lib/utils/video_utils.dart
+                  lib/utils/storage_pref.dart
+                  lib/models/common/video/cdn_type.dart
+                  lib/pages/setting/widgets/select_dialog.dart
+                  lib/pages/video/controller.dart
+                  lib/plugin/pl_player/controller.dart
+                  lib/plugin/pl_player/models/data_source.dart
+
+            - name: Build x86_64 dev APK
+              run: flutter build apk --release --target-platform android-x64 --android-project-arg dev=1 --no-pub
+
+            - name: Upload
+              uses: actions/upload-artifact@v7
+              with:
+                  name: PiliPlus_auto_cdn_x86_64
+                  path: build/app/outputs/flutter-apk/app-release.apk
