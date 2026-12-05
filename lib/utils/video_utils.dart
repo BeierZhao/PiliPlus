@@ -30,6 +30,11 @@ abstract final class VideoUtils {
   }) {
     defaultCDNService ??= cdnService;
 
+    // auto 模式的测速和切换由 CdnSelector 完成；同步调用时按备用URL处理
+    if (defaultCDNService == CDNService.auto) {
+      defaultCDNService = CDNService.backupUrl;
+    }
+
     if (defaultCDNService == CDNService.baseUrl) {
       return urls.first;
     }

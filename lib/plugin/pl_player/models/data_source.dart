@@ -1,3 +1,4 @@
+import 'package:PiliPlus/utils/cdn_selector.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:path/path.dart' as path;
 
@@ -15,7 +16,31 @@ class NetworkSource extends DataSource {
   NetworkSource({
     required super.videoSource,
     required super.audioSource,
+    this.cdnCandidates,
+    this.cdnIndex = 0,
   });
+
+  /// 自动 CDN 模式下按测速排序的候选节点，[cdnIndex] 为当前使用的节点
+  final List<CdnCandidate>? cdnCandidates;
+  final int cdnIndex;
+
+  /// 换到下一个候选节点，没有可用节点时返回 null
+  NetworkSource? nextCdn() {
+    final candidates = cdnCandidates;
+    if (candidates == null || cdnIndex + 1 >= candidates.length) return null;
+    final next = candidates[cdnIndex + 1];
+    return NetworkSource(
+      videoSource: next.video,
+      audioSource: next.audio ?? audioSource,
+      cdnCandidates: candidates,
+      cdnIndex: cdnIndex + 1,
+    );
+  }
+
+  bool get hasNextCdn =>
+      cdnCandidates != null && cdnIndex + 1 < cdnCandidates!.length;
+
+  CdnCandidate? get currentCdn => cdnCandidates?[cdnIndex];
 }
 
 class FileSource extends DataSource {

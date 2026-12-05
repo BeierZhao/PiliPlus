@@ -726,6 +726,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }) async {
     try {
       _processing = true;
+      _cancelCdnStallTimer();
       this.isLive = isLive;
       _videoType = videoType ?? VideoType.ugc;
       this.width = width;
@@ -887,6 +888,85 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     return player;
   }
 
+  String _mediaUri(DataSource dataSource) {
+    final video = dataSource.videoSource;
+    if (dataSource.audioSource case final audio? when (audio.isNotEmpty)) {
+      if (onlyPlayAudio.value) {
+        return audio;
+      }
+      // dely_open need provide length
+      return 'edl://'
+          '!no_chapters;'
+          // '!delay_open,media_type=video;'
+          '%${isFileSource ? utf8.encode(video).length : video.length}%$video;'
+          '!new_stream;!no_chapters;'
+          // '!delay_open,media_type=audio;'
+          '%${isFileSource ? utf8.encode(audio).length : audio.length}%$audio';
+    }
+    return video;
+  }
+
+  /// 自动 CDN：缓冲这么久没有新数据就换下一个节点
+  static const _cdnStallTimeout = Duration(seconds: 5);
+  Timer? _cdnStallTimer;
+  Duration _lastBuffer = Duration.zero;
+  DateTime _lastLoadProgress = DateTime.now();
+
+  /// 还有没试过的 CDN 节点；节点都试完后回到原来的重试逻辑
+  bool get _hasCdnFallback {
+    if (isLive) return false;
+    final source = dataSource;
+    return source is NetworkSource && source.hasNextCdn;
+  }
+
+  void _cancelCdnStallTimer() {
+    _cdnStallTimer?.cancel();
+    _cdnStallTimer = null;
+  }
+
+  void _onBufferingChanged(bool buffering) {
+    _cancelCdnStallTimer();
+    if (!buffering || !_hasCdnFallback) return;
+    _lastLoadProgress = DateTime.now();
+    _cdnStallTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      // 暂停时不算卡顿
+      if (_videoPlayerController?.state.playing != true) {
+        _lastLoadProgress = DateTime.now();
+        return;
+      }
+      if (DateTime.now().difference(_lastLoadProgress) >= _cdnStallTimeout) {
+        _cancelCdnStallTimer();
+        _switchToNextCdn('缓冲超时');
+      }
+    });
+  }
+
+  /// 换到下一个 CDN 节点并从当前位置继续播放；没有可换的节点时返回 false
+  bool _switchToNextCdn(String reason) {
+    if (isLive || _playerCount == 0) return false;
+    final source = dataSource;
+    if (source is! NetworkSource) return false;
+    final next = source.nextCdn();
+    final ctr = _videoPlayerController;
+    if (next == null || ctr == null || ctr.current.isEmpty) return false;
+    if (kDebugMode) {
+      debugPrint(
+        'CDN switch ($reason): ${source.currentCdn} -> ${next.currentCdn}',
+      );
+    }
+    dataSource = next;
+    _lastLoadProgress = DateTime.now();
+    final position = ctr.state.position;
+    final media = ctr.current.last.copyWith(
+      uri: _mediaUri(next),
+      // 还没开始播放时保留原来的起播位置（如历史进度）
+      start: position > Duration.zero ? position : null,
+    );
+    ctr.open(media, play: ctr.state.playing);
+    SmartDialog.showToast('$reason，已切换到 ${next.currentCdn!.name} 节点');
+    return true;
+  }
+
   late final buffer = Pref.initBuffer(_playbackSpeed.value);
   late final liveBuffer = Pref.initLiveBuffer();
 
@@ -928,21 +1008,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       'video-rotate': ?rotate?.toString(),
     };
 
-    String video = dataSource.videoSource;
+    final video = _mediaUri(dataSource);
     if (dataSource.audioSource case final audio? when (audio.isNotEmpty)) {
-      if (onlyPlayAudio.value) {
-        video = audio;
-      } else {
-        // dely_open need provide length
-        video =
-            ('edl://'
-            '!no_chapters;'
-            // '!delay_open,media_type=video;'
-            '%${isFileSource ? utf8.encode(video).length : video.length}%$video;'
-            '!new_stream;!no_chapters;'
-            // '!delay_open,media_type=audio;'
-            '%${isFileSource ? utf8.encode(audio).length : audio.length}%$audio');
-      }
       audioFilterExtras(volume, map: extras);
     }
 
@@ -1098,9 +1165,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }),
       stream.buffer.listen((Duration buffer) {
         buffered.value = buffer.inSeconds;
+        if (buffer != _lastBuffer) {
+          _lastBuffer = buffer;
+          _lastLoadProgress = DateTime.now();
+        }
       }),
       stream.buffering.listen((bool buffering) {
         isBuffering.value = buffering;
+        _onBufferingChanged(buffering);
         if (!playerStatus.isCompleted) {
           _stopWakeLockTimer();
           _updatePlaybackState();
@@ -1135,6 +1207,19 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             //tcp: ffurl_read returned 0xdfb9b0bb
             //tcp: ffurl_read returned 0xffffff99
             event.startsWith('tcp: ffurl_read returned ')) {
+          // 自动 CDN：直接换节点，不再用同一个地址重试
+          if (_hasCdnFallback) {
+            // 视频流和音频流可能同时报错，只切换一次
+            EasyThrottle.throttle(
+              'cdnSwitch',
+              const Duration(seconds: 3),
+              () {
+                _cancelCdnStallTimer();
+                _switchToNextCdn('节点加载失败');
+              },
+            );
+            return;
+          }
           EasyThrottle.throttle(
             'controllerStream.error.listen',
             const Duration(milliseconds: 10000),
@@ -1174,6 +1259,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 移除事件监听
   void _removeListeners() {
+    _cancelCdnStallTimer();
     _subscriptions?.forEach((e) => e.cancel());
     _subscriptions?.clear();
     _subscriptions = null;

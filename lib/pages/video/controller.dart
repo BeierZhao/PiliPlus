@@ -23,6 +23,7 @@ import 'package:PiliPlus/models/common/sponsor_block/post_segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/video/base_quality.dart';
+import 'package:PiliPlus/models/common/video/cdn_type.dart';
 import 'package:PiliPlus/models/common/video/source_type.dart';
 import 'package:PiliPlus/models/common/video/video_decode_type.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
@@ -65,6 +66,7 @@ import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/subtitle_utils.dart';
 import 'package:PiliPlus/utils/theme_utils.dart';
 import 'package:PiliPlus/utils/utils.dart';
+import 'package:PiliPlus/utils/cdn_selector.dart';
 import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:collection/collection.dart';
 import 'package:dio/dio.dart' show Options;
@@ -138,6 +140,30 @@ class VideoDetailController extends GetxController
   late VideoItem firstVideo;
   String? videoUrl;
   String? audioUrl;
+
+  /// 自动 CDN 模式下按测速排序的候选节点，第一个即当前的 videoUrl/audioUrl
+  List<CdnCandidate>? _cdnCandidates;
+
+  /// 选择 DASH 视频和音频的播放地址；自动 CDN 模式下先测速
+  Future<void> _selectDashUrls(VideoItem video, AudioItem? audio) async {
+    if (VideoUtils.cdnService == CDNService.auto) {
+      final candidates = await CdnSelector.rank(
+        CdnSelector.build(video.playUrls, audio?.playUrls),
+      );
+      if (candidates.isNotEmpty) {
+        _cdnCandidates = candidates;
+        videoUrl = candidates.first.video;
+        audioUrl = candidates.first.audio ?? '';
+        return;
+      }
+    }
+    _cdnCandidates = null;
+    videoUrl = VideoUtils.getCdnUrl(video.playUrls);
+    audioUrl = audio == null
+        ? ''
+        : VideoUtils.getCdnUrl(audio.playUrls, isAudio: true);
+  }
+
   Duration? defaultST;
   Duration? playedTime;
   String playedTimePos(bool hasParams) {
@@ -717,7 +743,7 @@ class VideoDetailController extends GetxController
   }
 
   /// 更新画质、音质
-  void updatePlayer() {
+  Future<void> updatePlayer() async {
     final currentVideoQa = this.currentVideoQa.value;
     if (currentVideoQa == null) return;
     _autoPlay.value = true;
@@ -727,16 +753,19 @@ class VideoDetailController extends GetxController
       ..buffered.value = 0;
 
     firstVideo = findVideoByQa(currentVideoQa.code, setCodecs: true);
-    videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
 
     /// 根据currentAudioQa 重新设置audioUrl
+    AudioItem? firstAudio;
     if (currentAudioQa != null) {
-      final firstAudio = data.dash!.audio!.firstWhere(
+      firstAudio = data.dash!.audio!.firstWhere(
         (i) => i.id == currentAudioQa!.code,
         orElse: () => data.dash!.audio!.first,
       );
-      audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
     }
+    final previousAudioUrl = audioUrl;
+    await _selectDashUrls(firstVideo, firstAudio);
+    if (firstAudio == null) audioUrl = previousAudioUrl;
+    if (isClosed) return;
 
     playerInit();
   }
@@ -772,6 +801,10 @@ class VideoDetailController extends GetxController
           : NetworkSource(
               videoSource: videoUrl!,
               audioSource: audioUrl,
+              // 只有地址仍是测速选出的那个时才启用故障切换（手动改过地址则不启用）
+              cdnCandidates: _cdnCandidates?.firstOrNull?.video == videoUrl
+                  ? _cdnCandidates
+                  : null,
             ),
       seekTo: seek,
       duration: data.timeLength == null
@@ -998,7 +1031,6 @@ class VideoDetailController extends GetxController
       currentDecodeFormats = targetDecode;
       currentVideoQa.value = VideoQuality.fromCode(targetQuality);
       _setVideoHeight();
-      videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
 
       AudioItem? firstAudio;
       final audioList = dash.audio;
@@ -1007,11 +1039,10 @@ class VideoDetailController extends GetxController
           audioList,
           plPlayerController.cacheAudioQa,
         );
-        audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
-      } else {
-        audioUrl = '';
       }
+      await _selectDashUrls(firstVideo, firstAudio);
+      if (isClosed) return;
       await initPlayerIfNeeded(autoFullScreenFlag);
     } else {
       _autoPlay.value = false;

@@ -151,6 +151,7 @@ class _CdnSelectDialogState extends State<CdnSelectDialog> {
   Future<void> _testAllCdnServices(BaseItem videoItem) async {
     for (final item in CDNService.values) {
       if (!mounted) break;
+      if (item == CDNService.auto) continue;
       await _testSingleCdn(item, videoItem);
     }
   }
